@@ -1,5 +1,6 @@
 // Whose Home Chat an agent's chat is: each person the agent works with has one. The owner's pointer is
 // Bot.chatSessionId; a teammate's is homeSessionId on their account share. The only module that knows.
+import { OWNER_VIEW_ACCOUNT } from '../workspace/identity/person-workspace-key'
 import type { Bot } from '../bot-types'
 import type { AutomationBotTarget } from '../automation-bot-target'
 import {
@@ -137,7 +138,8 @@ export function sameBotHome(left: BotHomeOf, right: BotHomeOf): boolean {
 }
 
 /** A teammate as their share row names them (name, else email); on a teammate's copy, which has no
- *  share list, as its host named them (`shareViewer`); else by account id. */
+ *  share list, as its host named them (`shareViewer`), the owner too (`OWNER_VIEW_ACCOUNT`); else by
+ *  account id. */
 export function botSharePersonName(
   bot: Pick<Bot, 'shares'> & Partial<Pick<Bot, 'shareViewer'>>,
   accountId: string
@@ -145,10 +147,12 @@ export function botSharePersonName(
   const share = bot.shares?.find(
     (entry): entry is BotAccountShare => entry.kind === 'account' && entry.accountId === accountId
   )
+  const viewer = bot.shareViewer
   return (
     share?.name ??
     share?.email ??
-    bot.shareViewer?.teammates.find((person) => person.accountId === accountId)?.name ??
+    (accountId === OWNER_VIEW_ACCOUNT ? viewer?.ownerName : undefined) ??
+    viewer?.teammates.find((person) => person.accountId === accountId)?.name ??
     accountId
   )
 }
