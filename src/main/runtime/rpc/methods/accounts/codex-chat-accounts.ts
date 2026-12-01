@@ -17,6 +17,68 @@ import { getSystemCodexHomePath } from '../../../../codex/configuration/homes/co
 import { assertCodexThreadAlreadyInHome } from '../../../../codex/history/resume/codex-thread-account-move'
 import { rateLimitSpentUntil } from '../../../../../shared/agent-usage/rate-limits/rate-limit-spent-windows'
 import { isCodexUsageSignInRequired } from '../../../../../shared/agent-accounts/codex/codex-auth-errors'
+import type { AgentSessionRecord } from '../../../../../shared/agent-session/lifecycle/agent-session-record'
+import type { AgentAccountSwitchNotice } from '../../../../../shared/native-chat/transcript/notices/agent-account-switch-notice'
+import type { StructuredAgentSessionHost } from '../../../../native-chat/agent-session-wire/host/structured-agent-session-host'
+import { agentAccountSwitchRow } from '../../../../native-chat/agent-session-wire/host/structured-agent-session-saved-account-switch'
+import { writeStructuredAgentSessionOrcaNote } from '../../../../native-chat/agent-session-wire/structured-agent-session-orca-note'
+import { readSavedUsageLimitCut } from '../../../../native-chat/agent-session-wire/recovery/structured-agent-session-usage-limit-chain'
+import {
+  cancelsCut,
+  isUsageLimitChatOpen
+} from '../../../../native-chat/agent-session-wire/recovery/structured-agent-session-usage-limit-disposition'
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+async function assertSystemHistory(record: AgentSessionRecord): Promise<void> {
+  const thread = record.providerHandleChain.at(-1)?.handle.nativeId
+  const system = getSystemCodexHomePath()
+  if (
+    thread &&
+    normalizeRuntimePathForComparison(agentSessionAccountHomePath(record.accountHome) ?? '') !==
+      normalizeRuntimePathForComparison(system)
+  ) {
+    await assertCodexThreadAlreadyInHome(thread, system)
+  }
+}
+
+function noteAccountSelection(
+  host: StructuredAgentSessionHost,
+  sessionId: string,
+  turnItemId: string,
+  notice: AgentAccountSwitchNotice
+): Promise<void> {
+  return writeStructuredAgentSessionOrcaNote(
+    host,
+    sessionId,
+    `chat-account-switch:${turnItemId}`,
+    agentAccountSwitchRow(notice)
+  ).catch((error: unknown) => {
+    host.deps.logger.warn('recording the chat account switch notice failed', {
+      scope: 'chat-account-switch',
+      sessionId,
+      error
+    })
+  })
+}
+
+async function assertChatHeld(
+  host: StructuredAgentSessionHost,
+  id: string,
+  turnItemId: string
+): Promise<void> {
+  const { store, journalDatabase } = host.deps
+  const cut = await readSavedUsageLimitCut(journalDatabase, id)
+  if (
+    cut?.turnItemId !== turnItemId ||
+    !isUsageLimitChatOpen(store, id) ||
+    cancelsCut(store.getRecord(id)?.usageLimitContinueCancel, cut)
+  ) {
+    throw new Error('This chat is no longer waiting on that usage limit.')
+  }
+}
 
 function accountId(
   accounts: CodexRateLimitAccountsState,
@@ -63,9 +125,12 @@ export const CODEX_CHAT_ACCOUNT_METHODS = [
     name: 'accounts.listForChat',
     permission: 'accounts-admin',
     params: ListChatAccountsParams,
-    handler: async ({ sessionId }, ctx): Promise<CodexChatAccounts> => {
+    handler: async ({ sessionId, turnItemId }, ctx): Promise<CodexChatAccounts> => {
       const { record } = await requireCodexChat(ctx, sessionId)
       const accounts = await ctx.runtime.readCodexChatAccountRoster()
+      const systemHistoryBlocked = turnItemId
+        ? await assertSystemHistory(record).catch(errorMessage)
+        : undefined
       return {
         sessionId,
         accounts: {
@@ -73,7 +138,8 @@ export const CODEX_CHAT_ACCOUNT_METHODS = [
           accounts: accounts.accounts.filter((account) => account.managedHomeRuntime !== 'wsl')
         },
         chatAccountId: accountId(accounts, record.accountOverride),
-        followsHost: !record.accountOverride
+        followsHost: !record.accountOverride,
+        ...(systemHistoryBlocked ? { systemHistoryBlocked } : {})
       }
     }
   }),
@@ -81,7 +147,10 @@ export const CODEX_CHAT_ACCOUNT_METHODS = [
     name: 'accounts.selectForChat',
     permission: 'accounts-admin',
     params: SelectChatAccountParams,
-    handler: async ({ sessionId, account }, ctx): Promise<CodexChatAccountSelection> => {
+    handler: async (
+      { sessionId, account, turnItemId },
+      ctx
+    ): Promise<CodexChatAccountSelection> => {
       const { host } = await requireCodexChat(ctx, sessionId)
       const store = host.deps.store
       const record = store.requireWritableRecord(sessionId)
@@ -93,69 +162,88 @@ export const CODEX_CHAT_ACCOUNT_METHODS = [
           : account === 'system'
             ? { kind: 'system' }
             : { kind: 'managed', id: account }
-      if (override?.kind === 'managed') {
-        await ctx.runtime.assertCodexChatAccountSignedIn(override.id)
-      }
-      const destination = await ctx.runtime.resolveStructuredAgentLaunchAccountHome({
-        ...record,
-        accountOverride: override
-      })
-      const destinationPath = agentSessionAccountHomePath(destination)
-      const system = getSystemCodexHomePath()
-      const head = record.providerHandleChain.at(-1)?.handle.nativeId
-      if (
-        head &&
-        destinationPath &&
-        normalizeRuntimePathForComparison(destinationPath) ===
-          normalizeRuntimePathForComparison(system) &&
-        normalizeRuntimePathForComparison(agentSessionAccountHomePath(record.accountHome) ?? '') !==
-          normalizeRuntimePathForComparison(system)
-      ) {
-        await assertCodexThreadAlreadyInHome(head, system)
-      }
-      const usage =
-        destination &&
-        (await host.deps.usageLimitAutoContinue
-          ?.accountUsage?.('codex', destination, override ?? undefined)
-          .catch(() => undefined))
-      const reading = usage?.account?.read()
-      if (reading && isCodexUsageSignInRequired(reading)) {
-        throw new Error('This Codex account needs to sign in again.')
-      }
-      const resetsAt = reading?.status === 'ok' ? rateLimitSpentUntil(reading) : undefined
-      const result = await host.serialize(sessionId, () => {
-        return store.updateRecord(
-          sessionId,
-          { kind: 'account-override', account: override, now: Date.now() },
-          () => {
-            const current = store.getRecord(sessionId)
-            if (
-              !current ||
-              current.accountOverride !== record.accountOverride ||
-              current.providerHandleChain.at(-1)?.handle.nativeId !== head ||
-              ctx.runtime.requireStore().getSettings() !== settings
-            ) {
-              throw new Error('The chat or its accounts changed. Try switching again.')
-            }
+      const to = accountLabel(roster, accountId(roster, override))
+      try {
+        if (override?.kind === 'managed') {
+          await ctx.runtime.assertCodexChatAccountSignedIn(override.id)
+        }
+        const destination = await ctx.runtime.resolveStructuredAgentLaunchAccountHome({
+          ...record,
+          accountOverride: override
+        })
+        const destinationPath = agentSessionAccountHomePath(destination)
+        const system = getSystemCodexHomePath()
+        const head = record.providerHandleChain.at(-1)?.handle.nativeId
+        if (
+          destinationPath &&
+          normalizeRuntimePathForComparison(destinationPath) ===
+            normalizeRuntimePathForComparison(system)
+        ) {
+          await assertSystemHistory(record)
+        }
+        const usage =
+          destination &&
+          (await host.deps.usageLimitAutoContinue
+            ?.accountUsage?.('codex', destination, override ?? undefined)
+            .catch(() => undefined))
+        const reading = usage?.account?.read()
+        if (reading && isCodexUsageSignInRequired(reading)) {
+          throw new Error('This Codex account needs to sign in again.')
+        }
+        const resetsAt = reading?.status === 'ok' ? rateLimitSpentUntil(reading) : undefined
+        const result = await host.serialize(sessionId, async () => {
+          if (turnItemId) {
+            await assertChatHeld(host, sessionId, turnItemId)
           }
+          return store.updateRecord(
+            sessionId,
+            { kind: 'account-override', account: override, now: Date.now() },
+            () => {
+              const current = store.getRecord(sessionId)
+              if (
+                !current ||
+                current.accountOverride !== record.accountOverride ||
+                current.providerHandleChain.at(-1)?.handle.nativeId !== head ||
+                ctx.runtime.requireStore().getSettings() !== settings
+              ) {
+                throw new Error('The chat or its accounts changed. Try switching again.')
+              }
+            }
+          )
+        })
+        const currentPath = agentSessionAccountHomePath(
+          result.launchedAccount?.accountHome ?? result.accountHome
         )
-      })
-      const currentPath = agentSessionAccountHomePath(
-        result.launchedAccount?.accountHome ?? result.accountHome
-      )
-      const runningAccount = settings.codexManagedAccounts?.find(
-        (entry) =>
-          normalizeRuntimePathForComparison(entry.managedHomePath) ===
-          normalizeRuntimePathForComparison(currentPath ?? '')
-      )
-      return {
-        sessionId,
-        accountLabel: accountLabel(roster, accountId(roster, override)),
-        followsHost: override === null,
-        ...(typeof resetsAt === 'number' && resetsAt > Date.now() ? { resetsAt } : {}),
-        ...(result.lastTurn?.state === 'open' && result.lease.claimStatus === 'live'
-          ? { runningAccountLabel: accountLabel(roster, runningAccount?.id ?? null) }
-          : {})
+        const runningAccount = settings.codexManagedAccounts?.find(
+          (entry) =>
+            normalizeRuntimePathForComparison(entry.managedHomePath) ===
+            normalizeRuntimePathForComparison(currentPath ?? '')
+        )
+        const selection: CodexChatAccountSelection = {
+          sessionId,
+          accountLabel: to,
+          followsHost: override === null,
+          ...(typeof resetsAt === 'number' && resetsAt > Date.now() ? { resetsAt } : {}),
+          ...(result.lastTurn?.state === 'open' && result.lease.claimStatus === 'live'
+            ? { runningAccountLabel: accountLabel(roster, runningAccount?.id ?? null) }
+            : {})
+        }
+        if (turnItemId) {
+          await noteAccountSelection(host, sessionId, turnItemId, {
+            to: selection.accountLabel,
+            scope: 'chat',
+            ...(selection.resetsAt === undefined ? {} : { resetsAt: selection.resetsAt })
+          })
+        }
+        return selection
+      } catch (error) {
+        if (turnItemId) {
+          await noteAccountSelection(host, sessionId, turnItemId, {
+            to,
+            reason: errorMessage(error)
+          })
+        }
+        throw error
       }
     }
   })
